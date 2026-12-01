@@ -1,0 +1,8 @@
+data:
+  seasons:
+    - "2023-24"
+    - "2024-25"
+  season_type: "Regular Season"
+  raw_path: "data/raw_games.parquet"
+  request_delay: 1.5
+  timeout: 60

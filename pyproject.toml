@@ -1,0 +1,19 @@
+[project]
+name = "nba-predictor"
+version = "0.1.0"
+description = ""
+authors = [
+    {name = "HoldHype",email = "dydykin07@gmail.com"}
+]
+requires-python = ">=3.12"
+dependencies = [
+    "pandas (>=3.1.2,<4.0.0)",
+    "pyarrow (>=26.0.1,<27.0.0)",
+    "pyyaml (>=6.0.4,<7.0.0)",
+    "nba-api (>=1.12.0,<2.0.0)"
+]
+
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
