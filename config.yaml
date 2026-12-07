@@ -1,8 +1,23 @@
 data:
   seasons:
+    - "2019-20"
+    - "2020-21"
+    - "2021-22"
+    - "2022-23"
     - "2023-24"
     - "2024-25"
+    - "2025-26"
   season_type: "Regular Season"
   raw_path: "data/raw_games.parquet"
+  processed_path: "data/features.parquet"
   request_delay: 1.5
   timeout: 60
+
+features:
+  rolling_windows: [5, 10]
+  elo_start: 1500.0
+  elo_k: 20.0
+  elo_home_advantage: 100.0
+
+split:
+  test_season: "2024-25"
