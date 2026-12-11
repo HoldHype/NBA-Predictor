@@ -1,38 +1,31 @@
+import json
 from argparse import ArgumentParser
 
 import numpy as np
-from sklearn.metrics import log_loss
+from sklearn.metrics import f1_score, log_loss
 
 from src.data_loader import fetch_games, load_config
-from src.features import (
-    add_elo_features,
-    add_form_features,
-    add_rest_features,
-    add_score_rating_features,
+from src.experiment import (
+    DEVELOPMENT_SEASONS,
+    FEATURE_COLUMNS,
+    MODELS,
+    TUNING_RESULTS_PATH,
+    build_features,
 )
-from src.models import build_catboost_model, build_logistic_model, build_random_forest_model
+
 
 def main(final: bool = False) -> None:
-    games = fetch_games()
+    tuning_results = load_tuning_results()
+    print(f"Параметры из {TUNING_RESULTS_PATH}")
+    games_with_features = build_features(fetch_games())
 
-    #Предматчевые признаки
-    #Эло — разница рейтингов. Форма — разница в среднем перевесе за 5 игр.
-    #Отдых — разница в днях отдыха. Рейтинг по счёту учитывает силу соперника.
-    games_with_features = add_form_features(add_elo_features(games))
-    games_with_features = add_rest_features(games_with_features)
-    games_with_features = add_score_rating_features(games_with_features)
-
-    elo_and_form = ["ELO_DIFF", "NET_PTS_DIFF_5"]
-    elo_form_and_rest = [*elo_and_form, "REST_DIFF"]
-    all_features = [*elo_form_and_rest, "SCORE_RATING_DIFF"]
-
-    train_seasons = ["2019-20", "2020-21", "2021-22", "2022-23"]
-    val_season = "2023-24"
+    train_seasons = DEVELOPMENT_SEASONS[:-1]
+    val_season = DEVELOPMENT_SEASONS[-1]
     train_mask = games_with_features["SEASON"].isin(train_seasons)
     val_mask = games_with_features["SEASON"] == val_season
 
     if final:
-        #Лучшая модель на валидационных данных
+        # Модель выбрана по среднему LogLoss на валидационных сезонах.
         test_season = load_config()["split"]["test_season"]
         train = games_with_features.loc[train_mask | val_mask]
         test = games_with_features.loc[games_with_features["SEASON"] == test_season]
@@ -44,13 +37,20 @@ def main(final: bool = False) -> None:
             raise ValueError("Тестовый сезон должен идти после сезонов обучения.")
 
         y_test = test["HOME_WIN"]
-        model = build_logistic_model(C=10.0)
-        y_pred, y_proba = evaluate(train[all_features], train["HOME_WIN"], test[all_features], model)
+        model_id = tuning_results["best_model"]
+        name, build_model = MODELS[model_id]
+        params = tuning_results["models"][model_id]["params"]
+        model = build_model(**params)
+        y_pred, y_proba = evaluate(
+            train[FEATURE_COLUMNS], train["HOME_WIN"], test[FEATURE_COLUMNS], model
+        )
 
-        print("Финальная модель — логрегрессия (C=10, все четыре признака)")
+        print(f"Финальная модель — {name}")
+        print(f"Параметры: {format_params(params)}")
         print(f"Обучение {train_seasons[0]} – {val_season} ({len(train)} матчей)")
         print(f"Тест {test_season} ({len(test)} матчей)")
         print(f"Точность: {(y_pred == y_test.to_numpy()).mean():.2%}")
+        print(f"F1: {f1_score(y_test, y_pred, pos_label=1):.4f}")
         print(f"LogLoss: {log_loss(y_test, y_proba, labels=[0, 1]):.4f}")
 
         game = test.iloc[1]
@@ -61,13 +61,12 @@ def main(final: bool = False) -> None:
         return
 
     experiments = {
-        "Логрегрессия (только Эло)": (build_logistic_model, ["ELO_DIFF"]),
-        "Логрегрессия (Эло + форма)": (build_logistic_model, elo_and_form),
-        "Логрегрессия (Эло + форма + отдых)": (build_logistic_model, elo_form_and_rest),
-        "Логрегрессия (все четыре признака)": (build_logistic_model, all_features),
-        "Случайный лес (все четыре признака)": (build_random_forest_model, all_features),
-        "CatBoost (все четыре признака)": (build_catboost_model, all_features),
+        "Логрегрессия (только Эло)": ("logistic", FEATURE_COLUMNS[:1]),
+        "Логрегрессия (Эло + форма)": ("logistic", FEATURE_COLUMNS[:2]),
+        "Логрегрессия (Эло + форма + отдых)": ("logistic", FEATURE_COLUMNS[:3]),
     }
+    for model_id, (name, _) in MODELS.items():
+        experiments[f"{name} (все четыре признака)"] = (model_id, FEATURE_COLUMNS)
 
     y_train = games_with_features.loc[train_mask, "HOME_WIN"]
     y_val = games_with_features.loc[val_mask, "HOME_WIN"]
@@ -75,7 +74,7 @@ def main(final: bool = False) -> None:
     print(f"Обучение {train_seasons[0]}–{train_seasons[-1]} ({len(y_train)} матчей)")
     print(f"Валидация {val_season} ({len(y_val)} матчей)")
 
-    #Бейслайн
+    #Бейзлайн
     #Всегда выбираем хозяев
     baseline_accuracy = y_val.mean()
     baseline_home_win_prob = y_train.mean()
@@ -87,12 +86,14 @@ def main(final: bool = False) -> None:
     results = {"Бейслайн": {"accuracy": baseline_accuracy, "log_loss": baseline_log_loss}}
 
     #Сравнение моделей
-    # Для каждого варианта создаём и обучаем отдельную модель.
-    for name, (build_model, feature_columns) in experiments.items():
+    #Для каждого варианта создаём и обучаем отдельную модель.
+    for name, (model_id, feature_columns) in experiments.items():
         X_train = games_with_features.loc[train_mask, feature_columns]
         X_val = games_with_features.loc[val_mask, feature_columns]
 
-        model = build_model()
+        _, build_model = MODELS[model_id]
+        params = tuning_results["models"][model_id]["params"]
+        model = build_model(**params)
         y_pred, y_proba = evaluate(X_train, y_train, X_val, model)
 
         correct = y_pred == y_val.to_numpy()
@@ -100,6 +101,7 @@ def main(final: bool = False) -> None:
         model_log_loss = log_loss(y_val, y_proba, labels=[0, 1])
         results[name] = {"accuracy": model_accuracy, "log_loss": model_log_loss}
         print(name)
+        print(f"Параметры: {format_params(params)}")
         print(f"Точность: {model_accuracy:.2%}")
         print(f"Доля ошибок: {1 - model_accuracy:.2%}")
         print(f"LogLoss: {model_log_loss:.4f}\n")
@@ -108,6 +110,32 @@ def main(final: bool = False) -> None:
     best_result = results[best_name]
     print(f"Лучший результат по LogLoss на валидации {val_season}")
     print(f"{best_name} — LogLoss {best_result['log_loss']:.4f}, accuracy {best_result['accuracy']:.2%}")
+
+
+def load_tuning_results() -> dict:
+    rerun_command = "Выполните poetry run python -m src.tune."
+    try:
+        results = json.loads(TUNING_RESULTS_PATH.read_text(encoding="utf-8"))
+        params_by_model = results["models"]
+        valid_results = (
+            results["features"] == FEATURE_COLUMNS
+            and results["development_seasons"] == DEVELOPMENT_SEASONS
+            and results["best_model"] in MODELS
+            and all(isinstance(params_by_model[model_id]["params"], dict) for model_id in MODELS)
+        )
+    except FileNotFoundError:
+        raise SystemExit(f"Нет файла {TUNING_RESULTS_PATH}. {rerun_command}") from None
+    except (ValueError, KeyError, TypeError):
+        valid_results = False
+
+    if not valid_results:
+        raise SystemExit(f"Файл {TUNING_RESULTS_PATH} повреждён или устарел. {rerun_command}")
+    return results
+
+
+def format_params(params: dict) -> str:
+    return ", ".join(f"{name}={value}" for name, value in params.items())
+
 
 def evaluate(X_train, y_train, X_val, model):
     model.fit(X_train, y_train)
